@@ -50,6 +50,27 @@ func attach(_ unit: AVAudioUnit, voice: Voice, engine: AVAudioEngine,
     return schedule
 }
 
+/// Soft touches keep their gentle tone but play louder: the whole piano is raised after Dexed, and Apple's peak limiter
+/// holds loud chords under full scale, so velocity still shapes only the timbre it always did.
+let outputBoostDB: Float = 12
+
+@MainActor
+func addLimiter(_ engine: AVAudioEngine, format: AVAudioFormat? = nil) {
+    let limiter = AVAudioUnitEffect(audioComponentDescription: AudioComponentDescription(
+        componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_PeakLimiter,
+        componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0))
+    engine.attach(limiter)
+    let f = format ?? engine.outputNode.inputFormat(forBus: 0)
+    engine.disconnectNodeOutput(engine.mainMixerNode)
+    let trim = AVAudioMixerNode()   // 1 dB under the limiter's 0 dBFS ceiling, which it can overshoot by a hair
+    engine.attach(trim)
+    trim.outputVolume = 0.89
+    engine.connect(engine.mainMixerNode, to: limiter, format: f)
+    engine.connect(limiter, to: trim, format: f)
+    engine.connect(trim, to: engine.outputNode, format: f)
+    AudioUnitSetParameter(limiter.audioUnit, kLimiterParam_PreGain, kAudioUnitScope_Global, 0, outputBoostDB, 0)
+}
+
 @MainActor
 func runLive() async throws {
     let first = try await loadDexed()
@@ -61,6 +82,7 @@ func runLive() async throws {
         units.append(unit)
         instruments.append(try attach(unit, voice: voice, engine: engine, format: nil))
     }
+    addLimiter(engine)
     try engine.start()
     for (voice, unit) in zip(Voice.all, units) { try await apply(voice, to: unit.auAudioUnit) }
     let router = Router { i, m in m.send(to: instruments[i]) }
@@ -123,6 +145,7 @@ func testRender(_ directory: URL) async throws {
         defer { engine.stop() }
         try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: blockSize)
         let schedule = try attach(unit, voice: voice, engine: engine, format: format)
+        addLimiter(engine, format: format)
         try engine.start()
         try await apply(voice, to: unit.auAudioUnit)
         let filename = "\(i + 1)-\(voice.name.lowercased().replacingOccurrences(of: " ", with: "-")).wav"
