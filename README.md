@@ -45,4 +45,12 @@ Dexed's own cartridge directory is also searched, at `~/.local/share/DigitalSubu
 
 ## Mac
 
-There is no Mac build in this repo yet. The behavior above is the whole feature: a login item with no window, CoreMIDI in, the default speakers out, hotplug, sustain on CC 64, this voice list, and the five-C switch. Dexed ships a notarized Apple Silicon build (Audio Unit, VST3, and a standalone app). The standalone app opens a window and does not watch for the five C's, so the Mac port is a small host around Dexed, not that window left open.
+Install the Dexed Audio Unit and the Xcode Command Line Tools. From this checkout, run:
+
+```sh
+mac/install.sh
+```
+
+The installer builds the host, copies it to `~/.local/bin/midi-epiano`, and starts a LaunchAgent that runs at login. It plays through the Mac’s default output. Keep the checkout’s `cartridges/` folder in place, or set `MIDI_EPIANO_CARTRIDGES` to another bank directory when running the installer.
+
+Watch connections and sound changes with `tail -f ~/Library/Logs/midi-epiano.log`. Run `mac/uninstall.sh` to stop the host and remove the LaunchAgent and installed binary.
