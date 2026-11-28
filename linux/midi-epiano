@@ -1,0 +1,1004 @@
+#!/usr/bin/env python3
+"""Play plugged-in MIDI keyboards as 80s FM keyboard sounds.
+
+The sound starts as the classic E.PIANO 1 shape: algorithm 5, feedback 6, from
+Dexed's bundled SynprezFM bank. Five presses of the same C, with no other note
+in between, step to the next sound: synth bass, bells, synth brass, synth pad,
+synth lead, then Rhodes, then back to the piano. Yamaha's factory ROM is not
+used. Program-change buttons cannot leave the current sound. Audio goes
+through the PipeWire session. Nothing is shown on screen.
+"""
+
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+os.environ.setdefault("PIPEWIRE_LATENCY", "256/48000")
+os.environ.setdefault("PYTHONUNBUFFERED", "1")
+sys.path.insert(0, "/usr/share/carla")
+
+from carla_backend import (  # noqa: E402
+    BINARY_NATIVE,
+    CarlaHostDLL,
+    ENGINE_CALLBACK_PATCHBAY_CONNECTION_ADDED,
+    ENGINE_CALLBACK_PATCHBAY_PORT_ADDED,
+    ENGINE_OPTION_AUDIO_BUFFER_SIZE,
+    ENGINE_OPTION_AUDIO_SAMPLE_RATE,
+    ENGINE_OPTION_OSC_ENABLED,
+    ENGINE_OPTION_PATH_BINARIES,
+    ENGINE_OPTION_PATH_RESOURCES,
+    ENGINE_OPTION_PLUGIN_PATH,
+    ENGINE_OPTION_PROCESS_MODE,
+    ENGINE_OPTION_TRANSPORT_MODE,
+    ENGINE_PROCESS_MODE_CONTINUOUS_RACK,
+    ENGINE_TRANSPORT_MODE_INTERNAL,
+    PLUGIN_OPTION_FIXED_BUFFERS,
+    PLUGIN_OPTION_MAP_PROGRAM_CHANGES,
+    PLUGIN_OPTION_SEND_ALL_SOUND_OFF,
+    PLUGIN_OPTION_SEND_CHANNEL_PRESSURE,
+    PLUGIN_OPTION_SEND_CONTROL_CHANGES,
+    PLUGIN_OPTION_SEND_NOTE_AFTERTOUCH,
+    PLUGIN_OPTION_SEND_PITCHBEND,
+    PLUGIN_OPTION_SEND_PROGRAM_CHANGES,
+    PLUGIN_OPTION_SKIP_SENDING_NOTES,
+    PLUGIN_OPTION_USE_CHUNKS,
+    PLUGIN_VST3,
+)
+
+def cartridge_dir():
+    """Where the SynprezFM banks live.
+
+    A checkout keeps them beside the script. The installed service uses the
+    copy Dexed already has under the home directory.
+    """
+    env = os.environ.get("MIDI_EPIANO_CARTRIDGES")
+    if env:
+        return env
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    for path in (
+        os.path.join(script_dir, "cartridges"),
+        os.path.join(script_dir, "..", "cartridges"),
+    ):
+        if os.path.isdir(path):
+            return path
+    return os.path.expanduser(
+        "~/.local/share/DigitalSuburban/Dexed/Cartridges/SynprezFM"
+    )
+
+
+CARTRIDGE_DIR = cartridge_dir()
+# label, cartridge, voice index, ease the piano's steep velocity, chord level.
+# Several notes add up. Past full scale the top of the wave flattens and the
+# chord crackles. The level is Carla's volume for that voice, measured so a
+# six-note chord stays under the ceiling. Quieter voices stay at 1.
+INSTRUMENTS = (
+    ("FM piano", "SynprezFM_02.syx", 23, True, 0.60),
+    ("Synth bass", "SynprezFM_20.syx", 3, False, 1.00),
+    ("Bells", "SynprezFM_24.syx", 19, False, 0.55),
+    ("Synth brass", "SynprezFM_04.syx", 7, False, 0.25),
+    ("Synth pad", "SynprezFM_02.syx", 4, False, 0.75),
+    ("Synth lead", "SynprezFM_08.syx", 22, False, 0.65),
+    ("Rhodes", "SynprezFM_08.syx", 0, False, 0.60),
+)
+C_PRESSES = 5
+C_GAP = 2.0
+CLIENT_NAME = "FM Piano"
+GROUP_CARLA = 1
+GROUP_AUDIO_OUT = 3
+GROUP_MIDI_IN = 4
+CARLA_AUDIO_OUT_L = 3
+CARLA_AUDIO_OUT_R = 4
+CARLA_MIDI_IN = 5
+PLUGIN = 0
+
+# Unpacked operator byte -> (Dexed offset within the operator, max, kind).
+# Sysex stores OP6 first. Dexed lists OP1 first, 22 parameters each.
+OP_FIELDS = (
+    (0, 0, 99, "int"),
+    (1, 1, 99, "int"),
+    (2, 2, 99, "int"),
+    (3, 3, 99, "int"),
+    (4, 4, 99, "int"),
+    (5, 5, 99, "int"),
+    (6, 6, 99, "int"),
+    (7, 7, 99, "int"),
+    (16, 8, 99, "int"),
+    (17, 9, 1, "mode"),
+    (18, 10, 31, "coarse"),
+    (19, 11, 99, "int"),
+    (20, 12, 14, "detune"),
+    (8, 13, 99, "break"),
+    (9, 14, 99, "int"),
+    (10, 15, 99, "int"),
+    (11, 16, 3, "curve"),
+    (12, 17, 3, "curve"),
+    (13, 18, 7, "int"),
+    (14, 19, 3, "int"),
+    (15, 20, 7, "int"),
+)
+
+# Unpacked global byte -> (Dexed parameter, max, kind).
+# Dexed lists transpose before pitch-mod sensitivity. The cartridge does not.
+GLOBALS = (
+    (134, 5, 31, "algo"),
+    (135, 6, 7, "int"),
+    (136, 7, 1, "bool"),
+    (137, 8, 99, "int"),
+    (138, 9, 99, "int"),
+    (139, 10, 99, "int"),
+    (140, 11, 99, "int"),
+    (141, 12, 1, "bool"),
+    (142, 13, 5, "wave"),
+    (144, 14, 48, "transpose"),
+    (143, 15, 7, "int"),
+    (126, 16, 99, "int"),
+    (127, 17, 99, "int"),
+    (128, 18, 99, "int"),
+    (129, 19, 99, "int"),
+    (130, 20, 99, "int"),
+    (131, 21, 99, "int"),
+    (132, 22, 99, "int"),
+    (133, 23, 99, "int"),
+)
+
+HARD_KINDS = {"int", "algo", "bool"}
+
+
+def log(message):
+    print(f"midi-epiano: {message}", flush=True)
+
+
+def unpack_packed_voice(packed):
+    """DX7 128-byte packed voice -> 155-byte VCED. Operators stay OP6-first."""
+    out = []
+    for op in range(6):
+        part = packed[op * 17:(op + 1) * 17]
+        out.extend(part[0:8])
+        out += [
+            part[8],
+            part[9],
+            part[10],
+            part[11] & 3,
+            (part[11] >> 2) & 3,
+            part[12] & 7,
+            part[13] & 3,
+            (part[13] >> 2) & 7,
+            part[14],
+            part[15] & 1,
+            (part[15] >> 1) & 31,
+            part[16],
+            (part[12] >> 3) & 15,
+        ]
+    glob = packed[102:128]
+    out += list(glob[0:8])
+    out += [
+        glob[8] & 31,
+        glob[9] & 7,
+        (glob[9] >> 3) & 1,
+        glob[10],
+        glob[11],
+        glob[12],
+        glob[13],
+        glob[14] & 1,
+        (glob[14] >> 1) & 7,
+        (glob[14] >> 4) & 7,
+        glob[15],
+    ]
+    out += list(glob[16:26])
+    return bytes(out)
+
+
+def load_voice(path, index):
+    data = open(path, "rb").read()
+    if len(data) < 6 + (index + 1) * 128:
+        raise SystemExit(f"midi-epiano: cartridge is too small: {path}")
+    packed = data[6 + index * 128:6 + (index + 1) * 128]
+    voice = unpack_packed_voice(packed)
+    if len(voice) != 155:
+        raise SystemExit(f"midi-epiano: unpacked voice is {len(voice)} bytes")
+    name = packed[118:128].decode("latin1", "replace").strip()
+    return voice, name
+
+
+def voice_targets(voice):
+    """Yield (param index, raw value, max, kind) for one unpacked voice."""
+    for src, param, maximum, kind in GLOBALS:
+        yield param, voice[src], maximum, kind
+    for op in range(6):
+        # Packed operator 0 is OP6. Dexed OP1 starts at parameter 24.
+        dexed_op = 5 - op
+        base = 24 + dexed_op * 22
+        block = voice[op * 21:(op + 1) * 21]
+        for src, offset, maximum, kind in OP_FIELDS:
+            yield base + offset, block[src], maximum, kind
+
+
+def to_norm(_host, _param, raw, maximum):
+    """Map a DX7 integer into Dexed's 0..1 parameter.
+
+    A value just above the integer avoids float truncation that otherwise
+    lands on the next-lower step. The top and bottom stay exact.
+    """
+    if maximum <= 0 or raw >= maximum:
+        return 1.0
+    if raw <= 0:
+        return 0.0
+    return (raw + 0.45) / float(maximum)
+
+
+def text_matches(text, raw, kind):
+    got = (text or "").strip()
+    if kind == "algo":
+        return got == str(raw + 1)
+    if kind == "bool":
+        if raw:
+            return got.upper() in {"1", "ON", "YES"}
+        return got.upper() in {"0", "OFF", "NO"}
+    if kind == "int":
+        return got == str(raw)
+    return True
+
+
+def ease_velocity(voice):
+    """Make this piano less jumpy on the short keys.
+
+    Three operators sit at velocity 6 of 7, so a small change in force opens
+    or closes the metallic and howling layers. 3 keeps that response on a
+    gentler slope. Two mild carriers drop from 2 to 1. The steady carrier
+    stays as it is, and a hard hit still reaches the full voice.
+    """
+    voice = bytearray(voice)
+    # Operator blocks are OP6, OP5, OP4, OP3, OP2, OP1. Byte 15 is key velocity.
+    for operator, velocity in ((0, 3), (2, 3), (4, 3), (3, 1), (5, 1)):
+        voice[operator * 21 + 15] = velocity
+    return bytes(voice)
+
+
+def apply_voice(host, voice):
+    mismatches = []
+    for param, raw, maximum, kind in voice_targets(voice):
+        host.set_parameter_value(PLUGIN, param, to_norm(host, param, raw, maximum))
+    for op in range(6):
+        host.set_parameter_value(PLUGIN, 24 + op * 22 + 21, 1.0)
+    want_algo = str(voice[134] + 1)
+    want_feedback = str(voice[135])
+    # Algorithm text updates before the operators do. Wait until the voice
+    # that will actually sound is the one just sent.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        host.engine_idle()
+        mismatches = []
+        algo_ok = host.get_parameter_text(PLUGIN, 5).strip() == want_algo
+        feedback_ok = host.get_parameter_text(PLUGIN, 6).strip() == want_feedback
+        if algo_ok and feedback_ok:
+            for param, raw, maximum, kind in voice_targets(voice):
+                if kind not in HARD_KINDS:
+                    continue
+                got = host.get_parameter_text(PLUGIN, param)
+                if not text_matches(got, raw, kind):
+                    name = host.get_parameter_info(PLUGIN, param).get("name", "")
+                    mismatches.append((param, name, kind, raw, got))
+            if not mismatches:
+                break
+        time.sleep(0.02)
+    return mismatches
+
+
+def configure_plugin(host):
+    for option in (
+        PLUGIN_OPTION_SEND_CONTROL_CHANGES,
+        PLUGIN_OPTION_SEND_CHANNEL_PRESSURE,
+        PLUGIN_OPTION_SEND_NOTE_AFTERTOUCH,
+        PLUGIN_OPTION_SEND_PITCHBEND,
+        PLUGIN_OPTION_SEND_ALL_SOUND_OFF,
+    ):
+        host.set_option(PLUGIN, option, True)
+    for option in (
+        PLUGIN_OPTION_MAP_PROGRAM_CHANGES,
+        PLUGIN_OPTION_SEND_PROGRAM_CHANGES,
+        PLUGIN_OPTION_SKIP_SENDING_NOTES,
+    ):
+        host.set_option(PLUGIN, option, False)
+    host.set_ctrl_channel(PLUGIN, -1)
+    host.set_drywet(PLUGIN, 1.0)
+    host.set_volume(PLUGIN, 1.0)
+    host.set_active(PLUGIN, True)
+
+
+class MidiPorts:
+    def __init__(self):
+        self.ports = {}
+        self.conns = {}
+        self.by_id = {}
+
+    def callback(self, _ptr, action, plugin_id, value1, _value2, _value3, _valuef, value_str):
+        name = value_str.decode("utf-8", "replace") if value_str else ""
+        if action == ENGINE_CALLBACK_PATCHBAY_PORT_ADDED and plugin_id == GROUP_MIDI_IN:
+            self.ports[name] = value1
+            self.by_id[value1] = name
+        elif action == ENGINE_CALLBACK_PATCHBAY_CONNECTION_ADDED:
+            parts = name.split(":")
+            if len(parts) != 4:
+                return
+            try:
+                group_a, port_a, group_b, _port_b = (int(part) for part in parts)
+            except ValueError:
+                return
+            if group_a == GROUP_MIDI_IN and group_b == GROUP_CARLA:
+                source = self.by_id.get(port_a)
+                if source:
+                    self.conns[source] = plugin_id
+
+    def refresh(self, host):
+        for _ in range(4):
+            host.engine_idle()
+        self.ports.clear()
+        self.conns.clear()
+        self.by_id.clear()
+        host.patchbay_refresh(True)
+        for _ in range(30):
+            host.engine_idle()
+            time.sleep(0.005)
+
+
+def kernel_sources():
+    """Hardware MIDI outputs the piano should listen to."""
+    try:
+        text = subprocess.check_output(["/usr/bin/aconnect", "-l"], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    sources = []
+    client_id = None
+    client_name = ""
+    take = False
+    for line in text.splitlines():
+        client = re.match(r"client\s+(\d+):\s+'([^']*)'\s+\[([^\]]*)\]", line)
+        if client:
+            client_id = int(client.group(1))
+            client_name = client.group(2).strip()
+            kind = client.group(3)
+            take = (
+                "type=kernel" in kind
+                and client_id != 0
+                and client_name != "Midi Through"
+            )
+            continue
+        port = re.match(r"\s+(\d+)\s+'([^']*)'", line)
+        if port and take:
+            sources.append((client_id, int(port.group(1)), client_name, port.group(2).rstrip()))
+    return sources
+
+
+def piano_subscriptions():
+    """(client, port) pairs currently feeding an FM Piano sequencer client."""
+    try:
+        text = subprocess.check_output(["/usr/bin/aconnect", "-l"], text=True, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.CalledProcessError):
+        return set()
+    found = set()
+    ours = False
+    for line in text.splitlines():
+        client = re.match(r"client\s+(\d+):\s+'([^']*)'", line)
+        if client:
+            name = client.group(2)
+            ours = name.startswith(CLIENT_NAME) or name.startswith("FM_Piano")
+            continue
+        if ours and "Connected From:" in line:
+            payload = line.split("Connected From:", 1)[1]
+            for part in payload.split(","):
+                part = part.strip()
+                if ":" not in part:
+                    continue
+                client_s, port_s = part.split(":", 1)
+                try:
+                    found.add((int(client_s), int(port_s)))
+                except ValueError:
+                    continue
+    return found
+
+
+def match_port(ports, client_name, port_name):
+    exact = f"{client_name}:{port_name}"
+    if exact in ports:
+        return exact, ports[exact]
+    prefix = exact + " "
+    for name, port_id in ports.items():
+        if name.startswith(prefix):
+            return name, port_id
+    return None, None
+
+
+def sync_keyboards(host, ports, announced):
+    sources = kernel_sources()
+    subscribed = piano_subscriptions()
+    live = {(client_id, port) for client_id, port, _name, _port_name in sources}
+    # Refreshing the patchbay while a keyboard is already connected makes Carla
+    # assert and is unnecessary. Reconnect only when the set of keyboards changes.
+    if live and live <= subscribed and not (subscribed - live):
+        return []
+    if not getattr(sync_keyboards, "described", False):
+        sync_keyboards.described = True
+        readable = ", ".join(sorted(ports.ports)) or "(none)"
+        found = ", ".join(f"{client}:{port_name}" for _cid, _port, client, port_name in sources) or "(none)"
+        log(f"keyboards: {found}; readable MIDI: {readable}")
+    wanted = {}
+    for client_id, port, client_name, port_name in sources:
+        matched, port_id = match_port(ports.ports, client_name, port_name)
+        if matched is None:
+            continue
+        wanted[matched] = (client_id, port, port_id)
+
+    for name, conn_id in list(ports.conns.items()):
+        info = wanted.get(name)
+        alive = info is not None and (info[0], info[1]) in subscribed
+        if not alive:
+            log(f"disconnect {name} id {conn_id}")
+            host.patchbay_disconnect(True, conn_id)
+            announced.discard(name)
+
+    # Re-read after disconnects so a replugged keyboard is connected once.
+    subscribed = piano_subscriptions()
+    connected = []
+    for name, (client_id, port, port_id) in wanted.items():
+        if (client_id, port) in subscribed or name in announced:
+            connected.append(name)
+            continue
+        if host.patchbay_connect(True, GROUP_MIDI_IN, port_id, GROUP_CARLA, CARLA_MIDI_IN):
+            connected.append(name)
+            if name not in announced:
+                log(f"listening to {name}")
+                announced.add(name)
+        elif name not in announced:
+            log(f"could not listen to {name}")
+            announced.add(name)
+    for name in list(announced):
+        if name not in wanted and name not in connected:
+            log(f"keyboard gone: {name}")
+            announced.discard(name)
+    return connected
+
+
+class CRepeat:
+    """Five presses of one C, and nothing else, steps to the next instrument."""
+
+    def __init__(self):
+        self.note = None
+        self.count = 0
+        self.last = 0.0
+
+    def press(self, note, now):
+        same = note == self.note and now - self.last <= C_GAP
+        if note % 12 == 0 and same:
+            self.count += 1
+        elif note % 12 == 0:
+            self.note = note
+            self.count = 1
+        else:
+            self.note = None
+            self.count = 0
+        self.last = now
+        if self.count >= C_PRESSES:
+            self.note = None
+            self.count = 0
+            return True
+        return False
+
+
+class NoteWatch:
+    """Read note-ons from the keyboard without sitting in the audio path."""
+
+    def __init__(self):
+        self.notes = queue.Queue()
+        self._proc = None
+        self._endpoint = None
+        self._lock = threading.Lock()
+
+    def follow(self, client_id, port):
+        endpoint = (client_id, port)
+        with self._lock:
+            if endpoint == self._endpoint and self._proc and self._proc.poll() is None:
+                return
+            self._stop_locked()
+            self._endpoint = endpoint
+            self._proc = subprocess.Popen(
+                ["/usr/bin/stdbuf", "-oL", "/usr/bin/aseqdump", "-p", f"{client_id}:{port}"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            threading.Thread(target=self._read, args=(self._proc,), daemon=True).start()
+            log(f"watching notes on {client_id}:{port}")
+
+    def _read(self, proc):
+        pattern = re.compile(r"Note on\s+(\d+),\s+note\s+(\d+),\s+velocity\s+(\d+)")
+        for line in proc.stdout:
+            match = pattern.search(line)
+            if not match or int(match.group(3)) <= 0:
+                continue
+            self.notes.put((int(match.group(2)), time.monotonic()))
+
+    def stop(self):
+        with self._lock:
+            self._stop_locked()
+
+    def _stop_locked(self):
+        proc = self._proc
+        self._proc = None
+        self._endpoint = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def load_instrument(host, spec):
+    label, filename, index, ease, level = spec
+    voice, _raw_name = load_voice(os.path.join(CARTRIDGE_DIR, filename), index)
+    if ease:
+        voice = ease_velocity(voice)
+    # Drop the level before the new voice sounds, so a chord cannot clip
+    # while the parameters are still settling.
+    host.set_volume(PLUGIN, level)
+    mismatches = apply_voice(host, voice)
+    algo = host.get_parameter_text(PLUGIN, 5).strip()
+    feedback = host.get_parameter_text(PLUGIN, 6).strip()
+    if algo != str(voice[134] + 1) or feedback != str(voice[135]):
+        log(f"{label} did not load (algorithm {algo}, feedback {feedback})")
+        return False
+    if mismatches:
+        detail = ", ".join(
+            f"{item[1] or item[0]} wanted {item[3]} got {item[4]!r}" for item in mismatches[:4]
+        )
+        log(f"{label} parameter mismatch: {detail}")
+    return True
+
+
+def relaunch_for_keyboards():
+    """Start over so Carla's one safe port scan sees the current keyboards."""
+    hops = int(os.environ.get("MIDI_EPIANO_RELAUNCH", "0") or "0")
+    if hops >= 2:
+        log("keyboard change still pending after relaunch")
+        return
+    WATCH.stop()
+    os.environ["MIDI_EPIANO_RELAUNCH"] = str(hops + 1)
+    log("relaunching to pick up a MIDI keyboard change")
+    script = os.path.realpath(__file__)
+    os.execv(sys.executable, [sys.executable, script])
+
+
+WATCH = NoteWatch()
+
+
+def start_engine(ports=None):
+    host = CarlaHostDLL("/usr/lib/carla/libcarla_standalone2.so", False)
+    host.set_engine_option(ENGINE_OPTION_PROCESS_MODE, ENGINE_PROCESS_MODE_CONTINUOUS_RACK, "")
+    host.set_engine_option(ENGINE_OPTION_TRANSPORT_MODE, ENGINE_TRANSPORT_MODE_INTERNAL, "")
+    host.set_engine_option(ENGINE_OPTION_AUDIO_BUFFER_SIZE, 256, "")
+    host.set_engine_option(ENGINE_OPTION_AUDIO_SAMPLE_RATE, 48000, "")
+    host.set_engine_option(ENGINE_OPTION_PLUGIN_PATH, PLUGIN_VST3, "/usr/lib/vst3")
+    host.set_engine_option(ENGINE_OPTION_PATH_BINARIES, 0, "/usr/lib/carla")
+    host.set_engine_option(ENGINE_OPTION_PATH_RESOURCES, 0, "/usr/share/carla/resources")
+    host.set_engine_option(ENGINE_OPTION_OSC_ENABLED, 0, "")
+    # Carla lists MIDI ports once while the engine starts. Keep that list.
+    # Scanning again later asserts inside Carla and is unnecessary.
+    if ports is not None:
+        host.set_engine_callback(ports.callback)
+    if not host.engine_init("PulseAudio", CLIENT_NAME):
+        raise SystemExit(f"midi-epiano: audio engine failed: {host.get_last_error()}")
+    if not host.add_plugin(BINARY_NATIVE, PLUGIN_VST3, "/usr/lib/vst3/Dexed.vst3", "Dexed", "Dexed", 0, None, 0):
+        if host.get_current_plugin_count() < 1:
+            raise SystemExit(f"midi-epiano: Dexed did not load: {host.get_last_error()}")
+    for _ in range(20):
+        host.engine_idle()
+    configure_plugin(host)
+    if not load_instrument(host, INSTRUMENTS[0]):
+        host.engine_close()
+        raise SystemExit("midi-epiano: FM piano did not load")
+    # Rack mode keeps the plugin audio inside Carla until the outputs are
+    # patched to the playback device. Without this the stream stays silent.
+    for _ in range(10):
+        host.engine_idle()
+    left = host.patchbay_connect(True, GROUP_CARLA, CARLA_AUDIO_OUT_L, GROUP_AUDIO_OUT, 1)
+    right = host.patchbay_connect(True, GROUP_CARLA, CARLA_AUDIO_OUT_R, GROUP_AUDIO_OUT, 2)
+    if not (left and right):
+        log(f"speaker connect failed: {host.get_last_error()}")
+    else:
+        log("speakers connected")
+    log(f"ready, {INSTRUMENTS[0][0]}")
+    return host
+
+
+def run_service():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    lock_path = os.path.join(runtime, "midi-epiano.lock")
+    lock_file = open(lock_path, "w")
+    import fcntl
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log("already running")
+        return 0
+
+    ports = MidiPorts()
+    host = start_engine(ports)
+    announced = set()
+    gesture = CRepeat()
+    program = 0
+    stop = {"flag": False}
+
+    def request_stop(_signum, _frame):
+        # Carla's engine_close can wait forever once the audio thread is stopping.
+        WATCH.stop()
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    # Connecting a keyboard in the first moments stops the audio thread.
+    # Leave the microphone links alone. Disconnecting them stops it too.
+    # Dexed does not pass that input on to the speakers.
+    started = time.monotonic()
+    next_sync = started + 2.0
+    try:
+        while not stop["flag"]:
+            host.engine_idle()
+            now = time.monotonic()
+            while True:
+                try:
+                    note, when = WATCH.notes.get_nowait()
+                except queue.Empty:
+                    break
+                if gesture.press(note, when):
+                    program = (program + 1) % len(INSTRUMENTS)
+                    spec = INSTRUMENTS[program]
+                    if load_instrument(host, spec):
+                        log(f"instrument {spec[0]}")
+                    else:
+                        program = (program - 1) % len(INSTRUMENTS)
+            if now >= next_sync:
+                sync_keyboards(host, ports, announced)
+                sources = kernel_sources()
+                if sources:
+                    WATCH.follow(sources[0][0], sources[0][1])
+                subscribed = piano_subscriptions()
+                live = {(client_id, port) for client_id, port, _name, _port_name in sources}
+                # A keyboard that was plugged in after startup is absent from Carla's
+                # port list. Extra connections, such as a test sender, are ignored.
+                missing = any(
+                    (client_id, port) not in subscribed
+                    and match_port(ports.ports, client_name, port_name)[0] is None
+                    for client_id, port, client_name, port_name in sources
+                )
+                if missing:
+                    relaunch_for_keyboards()
+                elif live <= subscribed:
+                    os.environ["MIDI_EPIANO_RELAUNCH"] = "0"
+                next_sync = now + 1.0
+            time.sleep(0.02)
+    finally:
+        host.engine_close()
+    return 0
+
+
+def run_audition():
+    """Play one note on every instrument and print the level. Not the service."""
+    host = start_engine(None)
+    rec = subprocess.Popen(
+        [
+            "/usr/bin/pw-record",
+            "-P",
+            "node.name=rec-audition",
+            "--target",
+            "0",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+            "/tmp/midi-epiano-audition.wav",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        outs = subprocess.check_output(["/usr/bin/pw-link", "-o"], text=True, stderr=subprocess.DEVNULL)
+        ins = subprocess.check_output(["/usr/bin/pw-link", "-i"], text=True, stderr=subprocess.DEVNULL)
+        if "FM Piano:output_FL" in outs and "rec-audition:input_FL" in ins:
+            break
+        time.sleep(0.05)
+    subprocess.check_call(["/usr/bin/pw-link", "FM Piano:output_FL", "rec-audition:input_FL"])
+    subprocess.check_call(["/usr/bin/pw-link", "FM Piano:output_FR", "rec-audition:input_FR"])
+    time.sleep(0.2)
+    for index, spec in enumerate(INSTRUMENTS):
+        if index and not load_instrument(host, spec):
+            log(f"audition skip {spec[0]}")
+            continue
+        host.send_midi_note(PLUGIN, 0, 67, 108)
+        deadline = time.monotonic() + 0.45
+        peak = 0.0
+        while time.monotonic() < deadline:
+            host.engine_idle()
+            peak = max(peak, host.get_output_peak_value(PLUGIN, True))
+            time.sleep(0.02)
+        host.send_midi_note(PLUGIN, 0, 67, 0)
+        for _ in range(15):
+            host.engine_idle()
+            time.sleep(0.02)
+        algo = host.get_parameter_text(PLUGIN, 5).strip()
+        feedback = host.get_parameter_text(PLUGIN, 6).strip()
+        log(f"audition {spec[0]} algorithm {algo} feedback {feedback} peak {peak:.3f}")
+    rec.send_signal(signal.SIGINT)
+    rec.wait(timeout=5)
+    os._exit(0)
+
+
+def main():
+    if "--test" in sys.argv:
+        return run_tests()
+    if "--audition" in sys.argv:
+        return run_audition()
+    return run_service()
+
+
+def monitor_target():
+    sink = subprocess.check_output(["/usr/bin/pactl", "get-default-sink"], text=True).strip()
+    return sink + ".monitor"
+
+
+def start_recorder(path):
+    proc = subprocess.Popen(
+        ["/usr/bin/pw-record", "--target", monitor_target(), "--rate", "48000", "--channels", "2", path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc, time.monotonic()
+
+
+def stop_recorder(proc):
+    time.sleep(0.3)
+    proc.send_signal(signal.SIGINT)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
+
+
+def wav_rms(path, start, end):
+    import math
+    import struct
+    import wave
+    with wave.open(path) as handle:
+        rate = handle.getframerate()
+        channels = handle.getnchannels()
+        frames = handle.getnframes()
+        raw = handle.readframes(frames)
+    samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+    lo = max(0, int(start * rate) * channels)
+    hi = min(len(samples), int(end * rate) * channels)
+    segment = samples[lo:hi]
+    if not segment:
+        return 0.0
+    return math.sqrt(sum(sample * sample for sample in segment) / len(segment))
+
+
+def wav_slices(path, step=0.25):
+    import wave
+    with wave.open(path) as handle:
+        frames = handle.getnframes()
+        rate = handle.getframerate()
+    duration = frames / float(rate)
+    slices = []
+    start = 0.0
+    while start + step <= duration:
+        slices.append(f"{wav_rms(path, start, start + step):.0f}")
+        start += step
+    return " ".join(slices)
+
+
+def wav_freq(path, start, end):
+    import struct
+    import wave
+    with wave.open(path) as handle:
+        rate = handle.getframerate()
+        channels = handle.getnchannels()
+        frames = handle.getnframes()
+        raw = handle.readframes(frames)
+    samples = struct.unpack("<" + "h" * (len(raw) // 2), raw)
+    lo = max(0, int(start * rate) * channels)
+    hi = min(len(samples), int(end * rate) * channels)
+    mono = samples[lo:hi:channels]
+    count = min(len(mono), 8192)
+    if count < 2000:
+        return 0.0
+    chunk = list(mono[:count])
+    mean = sum(chunk) / count
+    energy = 0.0
+    for index, sample in enumerate(chunk):
+        chunk[index] = sample - mean
+        energy += chunk[index] * chunk[index]
+    if energy < 1e6:
+        return 0.0
+    best = 0.0
+    best_lag = 0
+    for lag in range(int(rate / 500), int(rate / 80)):
+        score = 0.0
+        last = count - lag
+        for index in range(0, last, 2):
+            score += chunk[index] * chunk[index + lag]
+        if score > best:
+            best = score
+            best_lag = lag
+    if best_lag == 0:
+        return 0.0
+    return rate / best_lag
+
+
+def run_tests():
+    """Prove the patch, the speaker path, and MIDI (notes, sustain, bend, program lock)."""
+    host = start_engine()
+    info = host.get_plugin_info(PLUGIN)
+    log(f"plugin {info.get('name')} options {info.get('optionsEnabled')}")
+    chord_path = "/tmp/midi-epiano-chord.wav"
+    midi_path = "/tmp/midi-epiano-midi.wav"
+
+    recorder, _started = start_recorder(chord_path)
+    time.sleep(0.45)
+    for note in (60, 64, 67, 72):
+        host.send_midi_note(PLUGIN, 0, note, 96)
+    deadline = time.monotonic() + 1.0
+    peak_l = 0.0
+    peak_r = 0.0
+    while time.monotonic() < deadline:
+        host.engine_idle()
+        peak_l = max(peak_l, host.get_output_peak_value(PLUGIN, True))
+        peak_r = max(peak_r, host.get_output_peak_value(PLUGIN, False))
+        time.sleep(0.02)
+    for note in (60, 64, 67, 72):
+        host.send_midi_note(PLUGIN, 0, note, 0)
+    for _ in range(15):
+        host.engine_idle()
+        time.sleep(0.02)
+    stop_recorder(recorder)
+    silence = wav_rms(chord_path, 0.05, 0.30)
+    chord = max(wav_rms(chord_path, start, start + 0.25) for start in (0.4, 0.7, 1.0, 1.3))
+    output = host.get_parameter_text(PLUGIN, 2).strip()
+    log(
+        f"speaker silence rms {silence:.1f} chord rms {chord:.1f} "
+        f"plugin peak {peak_l:.3f}/{peak_r:.3f} output {output!r} slices {wav_slices(chord_path)}"
+    )
+    # Let the electric-piano release finish so the MIDI recording starts quiet.
+    for _ in range(80):
+        host.engine_idle()
+        time.sleep(0.025)
+    midi_report, midi_ok = exercise_midi(host, midi_path)
+    algo = host.get_parameter_text(PLUGIN, 5).strip()
+    feedback = host.get_parameter_text(PLUGIN, 6).strip()
+    host.engine_close()
+    log(f"after program change algorithm {algo} feedback {feedback}")
+    log(midi_report)
+    speaker_ok = chord > 80 and silence < 25
+    locked = algo == "5" and feedback == "6"
+    return 0 if speaker_ok and midi_ok and locked else 1
+
+
+def exercise_midi(host, path):
+    sender = subprocess.Popen(
+        ["/tmp/epiano-send"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    ready = sender.stdout.readline().strip()
+    if not ready.startswith("ready"):
+        sender.kill()
+        return f"FAIL sender said {ready!r}", False
+    port_name = ready.split(" ", 1)[1]
+    ports = MidiPorts()
+    host.set_engine_callback(ports.callback)
+    ports.refresh(host)
+    matched = None
+    for name, port_id in ports.ports.items():
+        if name == port_name or name.startswith(port_name):
+            matched = (name, port_id)
+            break
+    if matched is None:
+        shown = ", ".join(sorted(ports.ports)) or "(none)"
+        sender.kill()
+        return f"FAIL test port {port_name} not in readable ports: {shown}", False
+    if not host.patchbay_connect(True, GROUP_MIDI_IN, matched[1], GROUP_CARLA, CARLA_MIDI_IN):
+        sender.kill()
+        return f"FAIL patchbay connect {matched[0]}: {host.get_last_error()}", False
+    for _ in range(25):
+        host.engine_idle()
+        time.sleep(0.01)
+    listing = subprocess.check_output(["/usr/bin/aconnect", "-l"], text=True, stderr=subprocess.DEVNULL)
+    interesting = [
+        line for line in listing.splitlines()
+        if "epiano" in line.lower() or "FM Piano" in line or "Connected" in line or "Connecting" in line
+    ]
+    log("midi ports: " + ", ".join(f"{name}={port_id}" for name, port_id in sorted(ports.ports.items())))
+    log("patchbay connect " + matched[0] + " id " + str(matched[1]))
+    log("aconnect:\n" + "\n".join(interesting))
+    recorder, started = start_recorder(path)
+    samples = []
+    sampling = {"on": True}
+
+    def sample_peaks():
+        while sampling["on"]:
+            samples.append((time.monotonic() - started, host.get_output_peak_value(PLUGIN, True)))
+            time.sleep(0.02)
+
+    worker = threading.Thread(target=sample_peaks, daemon=True)
+    worker.start()
+    time.sleep(0.35)
+    sender.stdin.write("go\n")
+    sender.stdin.flush()
+    marks = {}
+    while True:
+        line = sender.stdout.readline()
+        if not line:
+            break
+        marks[line.strip()] = time.monotonic() - started
+        host.engine_idle()
+    sender.wait(timeout=3)
+    sampling["on"] = False
+    worker.join(timeout=1)
+    stop_recorder(recorder)
+    def peak_between(start, end):
+        found = [value for stamp, value in samples if start <= stamp <= end]
+        return max(found) if found else 0.0
+    note_at = marks.get("note-on", 0.5)
+    sustain_at = marks.get("sustain", note_at + 1.0)
+    bend_at = marks.get("bend", sustain_at + 1.8)
+    # pw-record opens a little after the clock starts. Shift by the first loud slice.
+    delay = 0.0
+    scan = note_at
+    floor = wav_rms(path, 0.02, 0.20)
+    while scan < note_at + 1.2:
+        if wav_rms(path, scan, scan + 0.12) > max(40.0, floor * 3.0):
+            delay = scan - note_at
+            break
+        scan += 0.04
+    note_at += delay
+    sustain_at += delay
+    bend_at += delay
+    # Offsets follow the sleeps in /tmp/epiano-send.c.
+    note = wav_rms(path, note_at + 0.12, note_at + 0.48)
+    released = wav_rms(path, note_at + 0.68, note_at + 0.92)
+    sustain = wav_rms(path, sustain_at + 0.50, sustain_at + 1.00)
+    pedal_up = wav_rms(path, sustain_at + 1.35, sustain_at + 1.70)
+    center = wav_freq(path, bend_at + 0.08, bend_at + 0.32)
+    bent = wav_freq(path, bend_at + 0.55, bend_at + 0.85)
+    trail = " ".join(f"{name}@{stamp:.2f}" for name, stamp in marks.items())
+    report = (
+        f"note {note:.0f} released {released:.0f} sustain {sustain:.0f} "
+        f"pedal-up {pedal_up:.0f} hz {center:.1f}->{bent:.1f} delay {delay:.2f} "
+        f"({trail}) slices {wav_slices(path)}"
+    )
+    # Plugin peaks ignore the convolver, which turns a steady note into spikes.
+    go = marks.get("note-on", 0.35)
+    note_peak = peak_between(go + 0.05, go + 0.55)
+    hold_peak = peak_between(go + 1.45, go + 2.00)
+    up_peak = peak_between(go + 2.45, go + 2.75)
+    bend_peak = peak_between(go + 2.90, go + 3.15)
+    bent_peak = peak_between(go + 3.30, go + 3.65)
+    report += (
+        f" plugin note {note_peak:.3f} hold {hold_peak:.3f} up {up_peak:.3f} "
+        f"bend {bend_peak:.3f} bent {bent_peak:.3f}"
+    )
+    note_ok = note_peak > 0.2
+    sustain_ok = hold_peak > 0.05 and hold_peak > up_peak * 1.5
+    bend_ok = bend_peak > 0.15 and bent_peak > 0.05
+    if note_ok and sustain_ok and bend_ok:
+        return "PASS " + report, True
+    return "FAIL " + report, False
+
+
+if __name__ == "__main__":
+    sys.exit(main())

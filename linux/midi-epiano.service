@@ -1,0 +1,18 @@
+[Unit]
+Description=FM electric piano for MIDI keyboards
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire.service pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/midi-epiano
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=3
+Environment=PIPEWIRE_LATENCY=256/48000
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/usr/share/carla
+Environment=LD_LIBRARY_PATH=/usr/lib/carla
+
+[Install]
+WantedBy=default.target
